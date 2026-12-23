@@ -5,6 +5,7 @@ Design épuré : un bouton micro central, un sélecteur de mode, la dernière
 transcription, et des réglages intégrés (modèle, langue, lancement au démarrage).
 Le moteur (enregistrement + transcription + IA) est piloté via dictate.sh.
 """
+import array
 import json
 import os
 import socket
@@ -18,19 +19,21 @@ import urllib.request
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Gtk, Adw, GLib, Gdk, Gio  # noqa: E402
+from gi.repository import Gtk, Adw, GLib, Gdk, Gio, Graphene, Gsk  # noqa: E402
 
-DIR = os.path.expanduser("~/.local/share/whisper-dictation")
+DIR = os.environ.get("MEGAWHISPER_DIR") or os.path.expanduser(
+    "~/.local/share/whisper-dictation")
 SCRIPT = os.path.join(DIR, "dictate.sh")
 VENV_PY = os.path.join(DIR, "venv", "bin", "python")
 DAEMON = os.path.join(DIR, "daemon.py")
 SOCK = os.path.join(DIR, "daemon.sock")
 CONFIG = os.path.join(DIR, "config.json")
 PIDFILE = os.path.join(DIR, "recording.pid")
+WAV = os.path.join(DIR, "recording.wav")
 LASTFILE = os.path.join(DIR, "last.txt")
 STATEFILE = os.path.join(DIR, "state")
 HISTORY = os.path.join(DIR, "history.jsonl")
-APP_ID = "org.stelwey.WhisperDictation"
+APP_ID = os.environ.get("MEGAWHISPER_APP_ID") or "org.stelwey.WhisperDictation"
 AUTOSTART = os.path.expanduser("~/.config/autostart/whisper-dictation.desktop")
 DESKTOP_SRC = os.path.expanduser(
     "~/.local/share/applications/whisper-dictation.desktop")
@@ -39,6 +42,7 @@ CSS = """
 .record-btn {
     min-width: 128px;
     min-height: 128px;
+    padding: 0;
     border-radius: 999px;
     background: @accent_bg_color;
     color: @accent_fg_color;
@@ -55,16 +59,6 @@ CSS = """
 .record-btn.recording {
     background: @destructive_bg_color;
     color: @destructive_fg_color;
-    animation: wd-rings 2.4s cubic-bezier(0.2, 0.6, 0.3, 1) infinite;
-}
-/* deux ondes qui s'éloignent, décalées : plus calme qu'un simple clignotement */
-@keyframes wd-rings {
-    0%   { box-shadow: 0 0 0 0 alpha(@destructive_bg_color, 0.45),
-                       0 0 0 0 alpha(@destructive_bg_color, 0.25); }
-    50%  { box-shadow: 0 0 0 16px alpha(@destructive_bg_color, 0),
-                       0 0 0 6px alpha(@destructive_bg_color, 0.18); }
-    100% { box-shadow: 0 0 0 16px alpha(@destructive_bg_color, 0),
-                       0 0 0 26px alpha(@destructive_bg_color, 0); }
 }
 .record-btn.busy {
     background: #e5a50a;
@@ -75,14 +69,6 @@ CSS = """
     background: #9141ac;
     color: #ffffff;
     box-shadow: 0 8px 24px alpha(#9141ac, 0.35);
-}
-/* icône qui tourne pendant le traitement, plutôt qu'un bouton qui clignote */
-.record-btn.busy image, .record-btn.rewrite image {
-    animation: wd-spin 1.1s linear infinite;
-}
-@keyframes wd-spin {
-    from { -gtk-icon-transform: rotate(0deg); }
-    to   { -gtk-icon-transform: rotate(360deg); }
 }
 .record-btn.done {
     background: #2ec27e;
@@ -98,6 +84,7 @@ CSS = """
 .record-btn.errstate {
     background: @destructive_bg_color;
     color: @destructive_fg_color;
+    box-shadow: 0 8px 24px alpha(@destructive_bg_color, 0.35);
     animation: wd-shake 380ms ease-in-out;
 }
 @keyframes wd-shake {
@@ -186,6 +173,28 @@ def read_state():
         return "idle"
 
 
+def current_state():
+    """(état, âge en s). Un état resté bloqué après un plantage ou un redémarrage
+    (micro mort, traitement vieux de 10 min) compte comme « idle »."""
+    state = read_state()
+    try:
+        age = max(0.0, time.time() - os.path.getmtime(STATEFILE))
+    except OSError:
+        return "idle", 0.0
+    if state == "recording":
+        try:
+            with open(PIDFILE) as f:
+                pid = int(f.read())
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                if b"arecord" not in f.read():
+                    state = "idle"
+        except (OSError, ValueError):
+            state = "idle"
+    elif state in ("transcribing", "rewriting") and age > 600:
+        state = "idle"
+    return state, age
+
+
 def daemon_alive():
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -223,6 +232,90 @@ def restart_daemon():
     GLib.timeout_add(500, lambda: (prewarm_daemon(), False)[1])
 
 
+def voice_level():
+    """Niveau de la voix (0 à 1) sur les ~100 dernières ms de l'enregistrement."""
+    try:
+        with open(WAV, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            start = max(44, size - 3200)
+            start -= start % 2  # échantillons de 16 bits
+            f.seek(start)
+            data = f.read(3200)
+        pcm = array.array("h", data[:len(data) // 2 * 2])
+        rms = (sum(x * x for x in pcm[::4]) / max(1, len(pcm[::4]))) ** 0.5
+        return min(1.0, (rms / 6000) ** 0.6)
+    except OSError:
+        return 0.0
+
+
+class VoiceHalo(Gtk.Widget):
+    """Bouton micro entouré d'un halo rouge qui grandit avec la voix : on voit
+    tout de suite que le micro entend. Dessiné par GTK, seulement en dictée."""
+    MARGIN = 30
+
+    def __init__(self, child):
+        super().__init__()
+        self.set_halign(Gtk.Align.CENTER)
+        self._child = child
+        child.set_parent(self)
+        self._level = self._target = 0.0
+        self._tick = self._read_at = self._frame_at = 0
+
+    def do_measure(self, orientation, for_size):
+        mini, nat, _, _ = self._child.measure(orientation, -1)
+        return mini + 2 * self.MARGIN, nat + 2 * self.MARGIN, -1, -1
+
+    def do_size_allocate(self, width, height, baseline):
+        m = self.MARGIN
+        pos = Gsk.Transform.new().translate(Graphene.Point().init(m, m))
+        self._child.allocate(width - 2 * m, height - 2 * m, -1, pos)
+
+    def do_snapshot(self, snapshot):
+        if self._level > 0.01:
+            w, h = self.get_width(), self.get_height()
+            base = min(w, h) / 2 - self.MARGIN
+            for reach, alpha in ((1.0, 0.16), (0.55, 0.26)):
+                radius = base + (self.MARGIN - 2) * reach * self._level
+                rect = Graphene.Rect().init(w / 2 - radius, h / 2 - radius,
+                                            2 * radius, 2 * radius)
+                circle = Gsk.RoundedRect()
+                circle.init_from_rect(rect, radius)
+                color = Gdk.RGBA()
+                color.parse(f"rgba(224, 27, 36, {alpha})")
+                snapshot.push_rounded_clip(circle)
+                snapshot.append_color(color, rect)
+                snapshot.pop()
+        self.snapshot_child(self._child, snapshot)
+
+    def do_dispose(self):
+        if self._child:
+            self._child.unparent()
+            self._child = None
+
+    def set_listening(self, on):
+        if on and not self._tick:
+            self._frame_at = 0
+            self._tick = self.add_tick_callback(self._on_frame)
+        elif not on and self._tick:
+            self.remove_tick_callback(self._tick)
+            self._tick = 0
+            self._level = self._target = 0.0
+            self.queue_draw()
+
+    def _on_frame(self, _widget, clock):
+        now = clock.get_frame_time()
+        dt = min(0.1, (now - self._frame_at) / 1e6) if self._frame_at else 0.016
+        self._frame_at = now
+        if now - self._read_at > 60000:  # ~16 lectures par seconde suffisent
+            self._read_at = now
+            self._target = 0.18 + 0.82 * voice_level()
+        # monte vite, redescend doucement
+        speed = 18 if self._target > self._level else 6
+        self._level += (self._target - self._level) * min(1.0, speed * dt)
+        self.queue_draw()
+        return GLib.SOURCE_CONTINUE
+
+
 # ---------- fenêtre principale ----------
 class DictateWindow(Adw.ApplicationWindow):
     def __init__(self, app):
@@ -232,9 +325,8 @@ class DictateWindow(Adw.ApplicationWindow):
         self._syncing = False
         self._mode_buttons = {}
         self._last_seen = None
-        self._last_state = None
-        self._state_since = 0.0
         self._shown_visual = None
+        self._lost_mic = False
 
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
@@ -251,7 +343,7 @@ class DictateWindow(Adw.ApplicationWindow):
 
         clamp = Adw.Clamp(maximum_size=360, tightening_threshold=320)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-        box.set_margin_top(8)
+        box.set_margin_top(0)
         box.set_margin_bottom(24)
         box.set_margin_start(20)
         box.set_margin_end(20)
@@ -263,12 +355,20 @@ class DictateWindow(Adw.ApplicationWindow):
         self.rec_btn.add_css_class("record-btn")
         self.rec_icon = Gtk.Image.new_from_icon_name("audio-input-microphone-symbolic")
         self.rec_icon.set_pixel_size(46)
-        self.rec_btn.set_child(self.rec_icon)
+        # fondu entre l'icône et la roue d'attente
+        spinner = Adw.Spinner() if hasattr(Adw, "Spinner") else Gtk.Spinner(spinning=True)
+        spinner.set_size_request(46, 46)
+        spinner.set_halign(Gtk.Align.CENTER)
+        spinner.set_valign(Gtk.Align.CENTER)
+        self.rec_stack = Gtk.Stack(
+            transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=180)
+        self.rec_stack.add_named(self.rec_icon, "icon")
+        self.rec_stack.add_named(spinner, "spinner")
+        self.rec_btn.set_child(self.rec_stack)
         self.rec_btn.connect("clicked", self.on_toggle)
         btn_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        btn_wrap.set_margin_top(24)
-        btn_wrap.set_margin_bottom(4)
-        btn_wrap.append(self.rec_btn)
+        self.halo = VoiceHalo(self.rec_btn)
+        btn_wrap.append(self.halo)
         box.append(btn_wrap)
 
         # --- statut ---
@@ -358,8 +458,17 @@ class DictateWindow(Adw.ApplicationWindow):
         self._add_action("history", self.open_history)
         self._add_action("about", self.open_about)
 
+        # réagit aux fichiers dès qu'ils changent, au lieu de les relire en boucle
+        self._timer = 0
+        self._monitors = []
+        for path in (STATEFILE, CONFIG, LASTFILE):
+            mon = Gio.File.new_for_path(path).monitor_file(
+                Gio.FileMonitorFlags.WATCH_MOVES, None)
+            mon.set_rate_limit(50)
+            mon.connect("changed", lambda *_: self.refresh())
+            self._monitors.append(mon)
+        self.connect("close-request", self._on_close)
         self.refresh()
-        GLib.timeout_add(500, self._tick)
 
     def _add_action(self, name, cb):
         act = Gio.SimpleAction.new(name, None)
@@ -369,7 +478,6 @@ class DictateWindow(Adw.ApplicationWindow):
     # ---------- actions principales ----------
     def on_toggle(self, _btn):
         run_script("toggle")
-        GLib.timeout_add(200, self.refresh_once)
 
     def on_mode_toggled(self, btn, key):
         if self._syncing or not btn.get_active():
@@ -381,18 +489,30 @@ class DictateWindow(Adw.ApplicationWindow):
         text = read_last()
         if text:
             Gdk.Display.get_default().get_clipboard().set(text)
-            self.copy_btn.set_icon_name("emblem-ok-symbolic")
+            self.copy_btn.set_icon_name("object-select-symbolic")
             GLib.timeout_add(
                 1200, lambda: (self.copy_btn.set_icon_name("edit-copy-symbolic"), False)[1])
 
     # ---------- rafraîchissement ----------
-    def refresh_once(self):
-        self.refresh()
-        return GLib.SOURCE_REMOVE
+    def _on_close(self, _win):
+        self.halo.set_listening(False)
+        for mon in self._monitors:
+            mon.cancel()
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._timer = 0
+        return False
 
-    def _tick(self):
-        self.refresh()
-        return GLib.SOURCE_CONTINUE
+    def _refresh_in(self, ms):
+        """Un seul rappel en attente, et seulement pour un état qui évolue seul."""
+        if self._timer:
+            GLib.source_remove(self._timer)
+
+        def fire():
+            self._timer = 0
+            self.refresh()
+            return GLib.SOURCE_REMOVE
+        self._timer = GLib.timeout_add(ms, fire)
 
     # état -> (classe CSS, icône, titre, indice)
     STATE_VISUAL = {
@@ -400,11 +520,11 @@ class DictateWindow(Adw.ApplicationWindow):
                          "Prêt à dicter", "Touche le micro ou appuie sur Super + Z"),
         "recording":    ("recording", "media-playback-stop-symbolic",
                          "Enregistrement…", "Touche pour arrêter"),
-        "transcribing": ("busy", "emblem-synchronizing-symbolic",
+        "transcribing": ("busy", "view-refresh-symbolic",
                          "Transcription…", "Conversion de la voix en texte"),
-        "rewriting":    ("rewrite", "emblem-synchronizing-symbolic",
+        "rewriting":    ("rewrite", "view-refresh-symbolic",
                          "Amélioration…", "L'IA peaufine le texte"),
-        "done":         ("done", "emblem-ok-symbolic",
+        "done":         ("done", "object-select-symbolic",
                          "Copié", "Le texte est dans le presse-papier"),
         "error":        ("errstate", "dialog-error-symbolic",
                          "Erreur", "Une erreur est survenue"),
@@ -413,8 +533,6 @@ class DictateWindow(Adw.ApplicationWindow):
 
     def _apply_visual(self, state):
         if state == self._shown_visual:
-            if state == "recording":
-                self._update_elapsed()
             return
         self._shown_visual = state
         cls, icon, title, hint = self.STATE_VISUAL.get(
@@ -423,7 +541,12 @@ class DictateWindow(Adw.ApplicationWindow):
             self.rec_btn.remove_css_class(c)
         if cls:
             self.rec_btn.add_css_class(cls)
-        self.rec_icon.set_from_icon_name(icon)
+        if state in ("transcribing", "rewriting"):
+            self.rec_stack.set_visible_child_name("spinner")
+        else:
+            self.rec_icon.set_from_icon_name(icon)
+            self.rec_stack.set_visible_child_name("icon")
+        self.halo.set_listening(state == "recording")
         self.status_lbl.set_text(title)
         self.hint_lbl.set_text(hint)
 
@@ -436,15 +559,25 @@ class DictateWindow(Adw.ApplicationWindow):
             pass
 
     def refresh(self):
-        state = read_state()
-        now = time.monotonic()
-        if state != self._last_state:
-            self._last_state = state
-            self._state_since = now
+        state, age = current_state()
+        if state == "idle" and self._shown_visual == "recording" \
+                and read_state() == "recording" and not self._lost_mic:
+            self._lost_mic = True  # arrêt normal en cours, ou plantage ? on revérifie
+            self._refresh_in(1500)
+            return
+        self._lost_mic = False
         shown = state
-        if state in ("done", "error") and now - self._state_since > 1.6:
-            shown = "idle"
+        if state in ("done", "error"):
+            if age < 1.6:
+                self._refresh_in(int((1.7 - age) * 1000))
+            else:
+                shown = "idle"
         self._apply_visual(shown)
+        if shown == "recording":
+            self._update_elapsed()
+            self._refresh_in(1000)
+        elif shown in ("transcribing", "rewriting"):
+            self._refresh_in(5000)  # au cas où le traitement aurait planté
 
         cfg = load_config()
         current = cfg.get("current_mode", "")
@@ -609,6 +742,23 @@ class DictateWindow(Adw.ApplicationWindow):
         rep_row.connect("apply",
                         lambda row: set_config_key("replacements", _parse_replacements(row.get_text())))
         grp_vocab.add(rep_row)
+        conf_row = Adw.EntryRow(title="Selon le contexte (cloud=Claude, …)")
+        conf_row.set_tooltip_text(
+            "Mots parfois mal entendus : l'IA ne les corrige que si la phrase s'y prête")
+        conf = cfg.get("confusions", {}) or {}
+        conf_row.set_text(", ".join(f"{k}={v}" for k, v in conf.items()))
+        conf_row.set_show_apply_button(True)
+        conf_row.connect("apply", lambda row: set_config_key(
+            "confusions", _parse_replacements(row.get_text())))
+        grp_vocab.add(conf_row)
+        arch_adj = Gtk.Adjustment(lower=100, upper=20000, step_increment=100,
+                                  value=cfg.get("archive_max_mb", 1000))
+        arch_row = Adw.SpinRow(
+            title="Garder mes dictées (Mo)", adjustment=arch_adj,
+            subtitle="Audio et texte, sur ce PC, pour affiner le vocabulaire. 1000 Mo ≈ 110 h")
+        arch_adj.connect("value-changed", lambda a: set_config_key(
+            "archive_max_mb", int(a.get_value())))
+        grp_vocab.add(arch_row)
         page.add(grp_vocab)
 
         # --- Pendant la dictée ---
@@ -637,14 +787,23 @@ class DictateWindow(Adw.ApplicationWindow):
         grp2.add(mute_row)
         page.add(grp2)
 
+        quiet_adj = Gtk.Adjustment(lower=0, upper=120, step_increment=1,
+                                   value=cfg.get("silence_stop_min", 10))
+        quiet_row = Adw.SpinRow(
+            title="Couper après un silence (minutes)", adjustment=quiet_adj,
+            subtitle="Si le micro reste ouvert par oubli. 0 = jamais")
+        quiet_adj.connect("value-changed", lambda a: set_config_key(
+            "silence_stop_min", int(a.get_value())))
+        grp2.add(quiet_row)
+
         # --- Intégration ---
         grp3 = Adw.PreferencesGroup(title="Intégration")
         paste_row = Adw.SwitchRow(
             title="Coller automatiquement au curseur",
-            subtitle="Nécessite ydotool + un raccourci global (sinon : copié dans le presse-papier)")
+            subtitle="Écrit le texte dans la fenêtre active. Désactivé : simple copie")
         paste_row.set_active(cfg.get("auto_paste", False))
         paste_row.connect("notify::active",
-                          lambda row, _: set_config_key("auto_paste", row.get_active()))
+                          lambda row, _: self._set_auto_paste(row.get_active()))
         grp3.add(paste_row)
 
         sc_row = Adw.ActionRow(title="Raccourci global Super + Z",
@@ -674,6 +833,23 @@ class DictateWindow(Adw.ApplicationWindow):
                 win.add_toast(Adw.Toast.new(msg))
             except Exception:
                 pass
+
+    def _set_auto_paste(self, enabled):
+        """Le clavier virtuel (ydotool) ne tourne que si l'option est active."""
+        set_config_key("auto_paste", enabled)
+
+        def worker():
+            try:
+                ok = subprocess.run(
+                    ["sudo", "-n", "systemctl", "enable" if enabled else "disable",
+                     "--now", "ydotool"], capture_output=True, timeout=20).returncode == 0
+            except Exception:
+                ok = False
+            if enabled:
+                GLib.idle_add(self._toast_prefs, "Collage automatique activé ✓" if ok else
+                              "ydotool n'a pas démarré : le texte sera seulement copié")
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _test_key(self, url, key):
         if not key:
