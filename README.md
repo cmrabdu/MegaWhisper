@@ -42,11 +42,15 @@ en option, avec **repli automatique** vers le moteur local en cas d'échec.
 ## Fonctionnalités
 
 - **Local et privé** — l'audio et la transcription restent sur votre machine ; rien n'est envoyé sur le réseau (sauf si vous activez explicitement le moteur cloud Groq).
-- **Trois modes** — *Brut* (texte tel quel), *Propre* (correction des fautes et des mots mal transcrits d'après le contexte) et *Prompt* (reformulation en prompt clair pour une IA).
+- **Trois modes** — *Brut* (texte tel quel), *Propre* (correction des fautes et des mots mal transcrits d'après le contexte) et *Prompt* (vos demandes bien écrites pour une IA, sans rien ajouter).
 - **Whisper + Ollama** — transcription par faster-whisper, post-traitement optionnel par un modèle local via Ollama (`qwen3.5:4b` par défaut).
 - **Moteurs cloud Groq (optionnels, rapides)** — la transcription peut passer par Groq `whisper-large-v3` (ou Mistral Voxtral) et la correction IA par Groq `qwen/qwen3.8-27b` : la dictée est prête en ~1-2 s au lieu de dizaines de secondes en local. **Repli automatique** vers le local (faster-whisper + Ollama) si le cloud échoue ou que la clé manque. Réglé par `transcribe_backend` (`local` / `groq` / `mistral`) et `llm_backend` (`ollama` / `groq`).
-- **Compression Opus avant l'envoi cloud** — l'audio est transcodé en Opus via `ffmpeg` avant l'upload (~15× plus léger), ce qui rend la transcription des longues dictées rapide et fiable. Repli sur le WAV brut si `ffmpeg` est absent ; réessais automatiques sur erreurs réseau transitoires.
-- **Vocabulaire & remplacements** — une liste de jargon (`vocabulary`) est imposée au modèle de transcription via *hotwords*, et une table de remplacements littéraux (`replacements`, ex. `k8s` → `Kubernetes`) est appliquée après transcription.
+- **Compression Opus pendant la dictée** — l'audio est encodé en Opus par `ffmpeg` **pendant que vous parlez** (~13× plus léger) : rien à attendre à l'arrêt, ce qui rend la transcription des longues dictées rapide et fiable. Repli sur le WAV brut si `ffmpeg` est absent ; réessais automatiques sur erreurs réseau transitoires.
+- **Vocabulaire & remplacements** — une liste de jargon (`vocabulary`) est imposée au modèle de transcription via *hotwords*, et une table de remplacements littéraux (`replacements`, ex. `k8s` → `Kubernetes`) est appliquée après transcription. Les `confusions` (ex. `cloud` → `Claude`) ne sont corrigées par l'IA **que si le contexte s'y prête**. `tools/vocabulaire.py` cherche dans l'historique les mots à ajouter.
+- **Phrases inventées filtrées** — les « Sous-titrage Radio-Canada » ou « Thank you » que Whisper ajoute dans les silences sont retirés (le brut reste dans l'historique).
+- **Connexion cloud réutilisée** — ouverte dès l'arrêt du micro, elle sert à la transcription puis à l'IA.
+- **Micro oublié** — coupé après 10 min sans parole (`silence_stop_min`) ; le silence final est jeté.
+- **Archive plafonnée** — audio (Opus) et texte de chaque dictée restent dans `archive/`, sur votre machine, jusqu'à `archive_max_mb` (1000 Mo ≈ 110 h) ; les plus anciennes partent en premier.
 - **Injection de contexte** — un court extrait du presse-papier (et le titre de la fenêtre active sous Sway / Hyprland) guide la transcription **en local uniquement** ; cet indice n'est **jamais** envoyé au cloud, par souci de confidentialité.
 - **Journal de performance** — chaque dictée écrit une ligne dans `timings.log` (durée de parole, temps de transcription, temps d'IA, total, moteur réellement utilisé, ratio de vitesse).
 - **Historique consultable** — chaque dictée (texte final **et** brut, mode, moteur) est ajoutée à `history.jsonl` ; l'app l'affiche avec une recherche (menu → **Historique**).
@@ -71,6 +75,10 @@ daemon.py     Garde le modèle Whisper en RAM (socket Unix) et le décharge
               après inactivité, pour ne pas le recharger à chaque dictée.
 ```
 
+`extension/` est l'extension GNOME Shell : icône de la barre du haut qui suit la voix et
+l'état. Liée par `link-dev.sh`, elle se recharge à l'ouverture de session (la première fois :
+`gnome-extensions enable whisper-dictation@stelwey`).
+
 `tools/` contient deux scripts indépendants pour transcrire un **fichier** audio
 existant en plusieurs passes (voir [plus bas](#outils--transcrire-un-fichier-audio)).
 
@@ -88,6 +96,8 @@ Tout transite par le dossier d'installation `~/.local/share/whisper-dictation/` 
 | `state`         | État courant (idle / recording / transcribing / rewriting / done / error) |
 | `last.txt`      | Dernière transcription (affichée dans l'app)                 |
 | `recording.pid` | Présent = enregistrement en cours                            |
+| `recording.live`| Encodeur Opus de la dictée en cours                          |
+| `archive/`      | Audio et texte des dictées passées                           |
 | `daemon.sock`   | Socket Unix pour parler au daemon                            |
 | `history.jsonl` | Historique des dictées (texte final + brut, mode, moteur)    |
 | `timings.log`   | Journal de performance (une ligne par dictée, voir plus bas) |
@@ -107,7 +117,9 @@ Recommandé : **`ffmpeg`** (paquet `ffmpeg`) — sert à compresser l'audio en O
 avant l'envoi au cloud Groq (uploads ~15× plus légers, transcription des longues
 dictées plus rapide et fiable). En son absence, l'audio est envoyé en WAV brut.
 
-Optionnel : **`ydotool`** (démon `ydotoold` actif) pour le collage automatique au curseur.
+Optionnel : **`ydotool`** pour le collage automatique au curseur. Copiez `packaging/ydotool.conf`
+là où il l'indique (adaptez l'uid) ; l'interrupteur des réglages démarre et arrête le service
+(`sudo` sans mot de passe requis, sinon lancez `systemctl enable --now ydotool` vous-même).
 
 Optionnel : [**Ollama**](https://ollama.com) avec le modèle `qwen3.5:4b` pour les
 modes *Propre* et *Prompt* (`ollama pull qwen3.5:4b`).
@@ -158,7 +170,7 @@ personnalisé dans **Paramètres GNOME → Clavier → Raccourcis personnalisés
 |------------|-----|-------------------------------------------------------------|
 | **Brut**   | non | Texte tel quel, sans retouche.                              |
 | **Propre** | oui | Corrige fautes + mots manifestement mal transcrits d'après le contexte. |
-| **Prompt** | oui | Reformate la dictée en prompt clair et structuré pour une IA. |
+| **Prompt** | oui | Réécrit vos demandes clairement pour une IA, sans rien ajouter. |
 
 Les modes *Propre* et *Prompt* nécessitent Ollama (ou le moteur IA cloud Groq). Les
 prompts système de chaque mode sont définis dans `config.json` (`modes.*.system`) et
@@ -184,7 +196,7 @@ plus rapide : la dictée est prête en **~1-2 s** au lieu de dizaines de seconde
 
 Dans les deux cas, un échec du cloud (clé absente, réseau coupé, erreur serveur)
 provoque un **repli automatique** et silencieux vers le moteur local — vous obtenez
-toujours votre texte. Avant l'envoi, l'audio est compressé en Opus via `ffmpeg`
+toujours votre texte. L'audio est compressé en Opus via `ffmpeg` pendant la dictée
 (uploads ~15× plus légers) et les erreurs réseau transitoires sont réessayées.
 
 **Obtenir et configurer la clé :**
@@ -229,6 +241,10 @@ réglages et reste stockée localement dans `config.json` — elle n'est **pas**
 | `beam_size`          | Largeur de faisceau de la transcription locale ; `1` (défaut) = le plus rapide.               |
 | `context_injection`  | `true` : guide la transcription **locale** avec un indice de contexte (presse-papier / fenêtre). |
 | `vocabulary`         | Jargon : *hotwords* en local, `context_bias` chez Mistral, et consigne de l'IA de correction.  |
+| `confusions`         | Mots souvent mal entendus, corrigés par l'IA selon le contexte (ex. `cloud` → `Claude`).        |
+| `silence_stop_min`   | Coupe le micro après ce nombre de minutes sans parole (défaut 10 ; 0 = jamais).               |
+| `archive_max_mb`     | Taille maximale de `archive/` en Mo (défaut 1000).                                            |
+| `archive_days`       | Jours pendant lesquels le WAV d'origine est gardé en plus de l'Opus (défaut 14).              |
 | `replacements`       | Table de remplacements littéraux appliqués après transcription (ex. `k8s` → `Kubernetes`).    |
 
 `vocabulary` et `replacements` sont entièrement modifiables : ajoutez-y vos propres
