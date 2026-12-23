@@ -42,5 +42,20 @@ for f in "${CODE_FILES[@]}"; do
   echo "→ $f lié vers le dépôt"
 done
 
+# extension GNOME (icône de la barre du haut) ; prise en compte à la prochaine session
+EXT="$HOME/.local/share/gnome-shell/extensions/whisper-dictation@stelwey"
+if [ "$(readlink -f "$EXT")" = "$REPO/extension" ]; then
+  echo "✓ extension (déjà liée)"
+else
+  mkdir -p "$(dirname "$EXT")"
+  if [ -e "$EXT" ] && [ ! -L "$EXT" ]; then
+    # hors du dossier extensions/, sinon GNOME la chargerait en double
+    mv "$EXT" "$APP/extension.orig-$(date +%Y%m%d%H%M%S)"
+    echo "  (ancienne extension mise de côté dans $APP/)"
+  fi
+  ln -sfn "$REPO/extension" "$EXT"
+  echo "→ extension liée vers le dépôt"
+fi
+
 echo
 echo "Terminé. Relance l'app (Dictée vocale) pour utiliser le code du dépôt."

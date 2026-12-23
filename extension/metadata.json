@@ -1,0 +1,15 @@
+{
+  "uuid": "whisper-dictation@stelwey",
+  "name": "Whisper Dictation",
+  "description": "Dict\u00e9e vocale locale (faster-whisper + Ollama) : ic\u00f4ne pour choisir le mode, lancer/arr\u00eater la dict\u00e9e et voir l'\u00e9tat.",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50"
+  ],
+  "version": 1,
+  "settings-schema": ""
+}
