@@ -8,6 +8,11 @@ models/
 config.json
 recording.wav
 recording.pid
+recording.live
+live-*.ogg
+toggle.lock
+toggle.press
+archive/
 *.sock
 state
 state.tmp
