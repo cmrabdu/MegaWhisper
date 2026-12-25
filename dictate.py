@@ -566,6 +566,9 @@ def _opus_path(wav):
         return None
 
 
+_retries = []  # envois ratés de la dictée en cours, notés dans timings.log
+
+
 def _cloud_transcribe(url, key, fields, wav):
     """POST multipart OpenAI-compatible (/v1/audio/transcriptions), commun à Groq
     et Mistral. fields = liste de (nom, valeur) ; un nom peut se répéter."""
@@ -595,6 +598,7 @@ def _cloud_transcribe(url, key, fields, wav):
     try:
         last_err = None
         for attempt in range(3):  # réessais sur erreurs transitoires (reset, 429, 5xx)
+            t0 = time.monotonic()
             try:
                 out = json.loads(http_post(url, body, headers, timeout))
                 return out.get("text", "").strip()
@@ -604,6 +608,7 @@ def _cloud_transcribe(url, key, fields, wav):
                 last_err = e
             except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
                 last_err = e
+            _retries.append(f"{time.monotonic() - t0:.1f}s {last_err}".replace("\n", " ")[:80])
             time.sleep(0.6 * (attempt + 1))
         raise last_err
     finally:
@@ -967,7 +972,8 @@ def log_timing(cfg, used_backend, audio_s, text, t_transcribe, t_llm, t_total,
             f'texte={len(text)}c | transcription={t_transcribe:.1f}s '
             f'ia={t_llm:.1f}s total={t_total:.1f}s | '
             f'moteur={used_backend} ia={used_llm} | '
-            f'vitesse={rt:.2f}x_du_temps_de_parole\n')
+            f'vitesse={rt:.2f}x_du_temps_de_parole'
+            + (f' | envois ratés : {" ; ".join(_retries)}' if _retries else "") + "\n")
     try:
         with open(TIMINGS, "a") as f:
             f.write(line)
